@@ -1,496 +1,198 @@
-
-#include "net.hpp"
-#include <iostream>
-#include <string>
+// chat_server.cpp - multi-user chat server: ONE thread, select(), up to 60 clients.
+// Usage: chat_server [PORT]      (default 6000)
+#include <algorithm>
 #include <cctype>
+#include <iostream>
+#include <map>
+#include <string>
+#include <vector>
+#include "net.hpp"
 
-using namespace std;
+constexpr size_t MAX_CLIENTS = 60;   // R1
+constexpr size_t MAX_LINE    = 1024; // maximum line length
+constexpr size_t MAX_NAME    = 16;   // R5
 
-const int MAX_CLIENTS = 60;
-const int MAX_LINE_LENGTH = 1024;
+struct Client {
+    net::Socket sock;
+    std::string name;
+    std::string inbuf;   // bytes received but not yet a full line (R9)
+    std::string addr;
+    bool closing = false;
+};
 
-// Send the complete message.
-bool send_all(socket_t client_socket, const string& message)
-{
-    int total_sent = 0;
+using ClientMap = std::map<socket_t, Client>;  // ordered by socket number
 
-    while (total_sent < (int)message.length())
-    {
-        int sent = socket_send(
-            client_socket,
-            message.c_str() + total_sent,
-            (int)message.length() - total_sent
-        );
-
-        if (sent <= 0)
-            return false;
-
-        total_sent += sent;
-    }
-
-    return true;
+static std::string lower(std::string s) {
+    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
 }
 
-// Broadcast to all clients except the sender.
-void broadcast_message(
-    socket_t clients[],
-    socket_t sender,
-    const string& message)
-{
-    for (int i = 0; i < MAX_CLIENTS; i++)
-    {
-        if (clients[i] != INVALID_SOCKET_VALUE &&
-            clients[i] != sender)
-        {
-            if (!send_all(clients[i], message))
-            {
-                cout << "Message sending failed for "
-                     << "Client " << i + 1 << endl;
-            }
-        }
-    }
+static bool valid_name(const std::string& n) {
+    if (n.empty() || n.size() > MAX_NAME) return false;
+    return std::all_of(n.begin(), n.end(), [](unsigned char c) {
+        return std::isalnum(c) || c == '_';
+    });
 }
 
-// Check whether a username is valid.
-bool valid_username(const string& name)
-{
-    if (name.empty() || name.length() > 16)
-        return false;
-
-    for (unsigned char ch : name)
-    {
-        if (!isalnum(ch) && ch != '_')
-            return false;
-    }
-
-    return true;
-}
-
-// Check whether a username is already in use.
-bool username_exists(
-    string usernames[],
-    socket_t clients[],
-    const string& name,
-    int current_client)
-{
-    for (int i = 0; i < MAX_CLIENTS; i++)
-    {
-        if (i != current_client &&
-            clients[i] != INVALID_SOCKET_VALUE &&
-            usernames[i] == name)
-        {
-            return true;
-        }
-    }
-
+static bool name_in_use(const ClientMap& clients, const std::string& n, const Client* self) {
+    for (const auto& kv : clients)
+        if (&kv.second != self && lower(kv.second.name) == lower(n)) return true;
     return false;
 }
 
-// Disconnect a client and notify everyone else.
-void disconnect_client(
-    int index,
-    socket_t clients[],
-    string usernames[],
-    string input_buffers[])
-{
-    if (clients[index] == INVALID_SOCKET_VALUE)
+// Send one line to one client. On failure, mark the client for removal.
+static void send_line(Client& c, const std::string& text) {
+    if (c.closing) return;
+    std::string line = text + "\n";
+    if (!net::send_all(c.sock.get(), line.data(), line.size())) c.closing = true;
+}
+
+// Send one line to every client except "except" (may be nullptr).
+static void broadcast(ClientMap& clients, const std::string& text, const Client* except) {
+    for (auto& kv : clients)
+        if (&kv.second != except) send_line(kv.second, text);
+}
+
+static void handle_line(ClientMap& clients, Client& c, const std::string& line) {
+    if (line.empty()) return;
+
+    if (line[0] != '/') {                               // R4: chat text
+        broadcast(clients, c.name + ": " + line, &c);
         return;
+    }
+    // Split the command and its argument.
+    size_t sp = line.find(' ');
+    std::string cmd = lower(line.substr(0, sp));
+    std::string arg = (sp == std::string::npos) ? "" : line.substr(sp + 1);
+    while (!arg.empty() && arg.front() == ' ') arg.erase(arg.begin());
+    while (!arg.empty() && arg.back() == ' ') arg.pop_back();
 
-    string name = usernames[index];
-
-    cout << name << " disconnected." << endl;
-
-    close_socket(clients[index]);
-
-    clients[index] = INVALID_SOCKET_VALUE;
-    usernames[index].clear();
-    input_buffers[index].clear();
-
-    broadcast_message(
-        clients,
-        INVALID_SOCKET_VALUE,
-        name + " left\n"
-    );
+    if (cmd == "/nick") {                               // R5
+        if (!valid_name(arg)) {
+            send_line(c, "Error: name must be 1-16 letters, digits or _");
+        } else if (name_in_use(clients, arg, &c)) {
+            send_line(c, "Error: that name is in use");
+        } else if (arg != c.name) {
+            std::string old = c.name;
+            c.name = arg;
+            broadcast(clients, old + " is now " + c.name, nullptr);   // R8
+        }
+    } else if (cmd == "/who") {                         // R6
+        std::string list = "Users:";
+        for (const auto& kv : clients) list += " " + kv.second.name;
+        send_line(c, list);
+    } else if (cmd == "/quit") {                        // R7
+        send_line(c, "Goodbye");
+        c.closing = true;
+    } else {
+        send_line(c, "Error: unknown command " + cmd);
+    }
 }
 
-// Process one complete line from a client.
-bool handle_line(
-    int index,
-    const string& line,
-    socket_t clients[],
-    string usernames[],
-    string input_buffers[])
-{
-    // Quit command.
-    if (line == "/quit")
-    {
-        disconnect_client(
-            index, clients, usernames, input_buffers
-        );
-
-        return false;
-    }
-
-    // List connected users.
-    if (line == "/who")
-    {
-        string response = "Users:";
-
-        for (int i = 0; i < MAX_CLIENTS; i++)
-        {
-            if (clients[i] != INVALID_SOCKET_VALUE)
-            {
-                response += " " + usernames[i];
-            }
-        }
-
-        response += "\n";
-
-        if (!send_all(clients[index], response))
-        {
-            disconnect_client(
-                index, clients, usernames, input_buffers
-            );
-
-            return false;
-        }
-
-        return true;
-    }
-
-    // Change username.
-    if (line.compare(0, 6, "/nick ") == 0)
-    {
-        string new_name = line.substr(6);
-
-        if (!valid_username(new_name))
-        {
-            send_all(
-                clients[index],
-                "Error: name must contain 1-16 letters, "
-                "digits, or underscores\n"
-            );
-
-            return true;
-        }
-
-        if (username_exists(
-            usernames, clients, new_name, index))
-        {
-            send_all(
-                clients[index],
-                "Error: that name is in use\n"
-            );
-
-            return true;
-        }
-
-        string old_name = usernames[index];
-
-        usernames[index] = new_name;
-
-        string notification =
-            old_name + " is now " + new_name + "\n";
-
-        broadcast_message(
-            clients,
-            INVALID_SOCKET_VALUE,
-            notification
-        );
-
-        cout << notification;
-
-        return true;
-    }
-
-    // Reject unknown commands.
-    if (!line.empty() && line[0] == '/')
-    {
-        send_all(
-            clients[index],
-            "Error: unknown command\n"
-        );
-
-        return true;
-    }
-
-    // Broadcast normal chat message.
-    if (!line.empty())
-    {
-        string message = usernames[index] + ": " + line + "\n";
-
-        cout << message;
-
-        broadcast_message(
-            clients,
-            clients[index],
-            message
-        );
-    }
-
-    return true;
-}
-
-int main()
-{
-    if (!net_init())
-    {
-        cout << "Networking initialization failed!" << endl;
-        return 1;
-    }
-
-    socket_t server_socket = socket(
-        AF_INET,
-        SOCK_STREAM,
-        IPPROTO_TCP
-    );
-
-    if (server_socket == INVALID_SOCKET_VALUE)
-    {
-        cout << "Socket creation failed!" << endl;
-        net_cleanup();
-        return 1;
-    }
-
-    sockaddr_in server_address{};
-
-    server_address.sin_family = AF_INET;
-    server_address.sin_port = htons(6000);
-    server_address.sin_addr.s_addr = INADDR_ANY;
-
-    if (bind(
-        server_socket,
-        (sockaddr*)&server_address,
-        sizeof(server_address)) < 0)
-    {
-        cout << "Bind failed!" << endl;
-
-        close_socket(server_socket);
-        net_cleanup();
-
-        return 1;
-    }
-
-    cout << "Server bound to port 6000." << endl;
-
-    if (listen(server_socket, MAX_CLIENTS) < 0)
-    {
-        cout << "Listen failed!" << endl;
-
-        close_socket(server_socket);
-        net_cleanup();
-
-        return 1;
-    }
-
-    cout << "Server is listening for multiple clients..."
-         << endl;
-
-    socket_t clients[MAX_CLIENTS];
-
-    string usernames[MAX_CLIENTS];
-    string input_buffers[MAX_CLIENTS];
-
-    for (int i = 0; i < MAX_CLIENTS; i++)
-    {
-        clients[i] = INVALID_SOCKET_VALUE;
-    }
-
-    int next_user_id = 1;
-    bool running = true;
-
-    while (running)
-    {
-        fd_set readfds;
-
-        FD_ZERO(&readfds);
-        FD_SET(server_socket, &readfds);
-
-        socket_t max_socket = server_socket;
-
-        for (int i = 0; i < MAX_CLIENTS; i++)
-        {
-            if (clients[i] != INVALID_SOCKET_VALUE)
-            {
-                FD_SET(clients[i], &readfds);
-
-                if (clients[i] > max_socket)
-                    max_socket = clients[i];
-            }
-        }
-
-        int activity = socket_select_read(
-            &readfds,
-            max_socket,
-            nullptr
-        );
-
-        if (activity < 0)
-        {
-            cout << "Select failed!" << endl;
+// Remove all clients that are marked "closing" and tell the others (R8).
+static void reap(ClientMap& clients) {
+    bool again = true;
+    while (again) {
+        again = false;
+        for (auto it = clients.begin(); it != clients.end(); ++it) {
+            if (!it->second.closing) continue;
+            std::string name = it->second.name;
+            std::string addr = it->second.addr;
+            clients.erase(it);                          // Socket destructor closes it
+            std::cout << "[-] " << name << " (" << addr << ") left, "
+                      << clients.size() << " online" << std::endl;
+            broadcast(clients, name + " left", nullptr);
+            again = true;                               // broadcast may mark others
             break;
         }
+    }
+}
 
-        // Accept a new client.
-        if (FD_ISSET(server_socket, &readfds))
-        {
-            socket_t new_client = accept(
-                server_socket, nullptr, nullptr
-            );
+int main(int argc, char** argv) {
+    const char* port = (argc > 1) ? argv[1] : "6000";
+    try {
+        net::Runtime runtime;
+        net::Socket listener = net::tcp_listen(port, 64);
+        std::cout << "Chat server on port " << port << " (max " << MAX_CLIENTS
+                  << " clients)" << std::endl;
 
-            if (new_client != INVALID_SOCKET_VALUE)
-            {
-                int slot = -1;
+        ClientMap clients;
+        int next_id = 1;
 
-                for (int i = 0; i < MAX_CLIENTS; i++)
-                {
-                    if (clients[i] == INVALID_SOCKET_VALUE)
-                    {
-                        slot = i;
-                        break;
-                    }
-                }
+        for (;;) {
+            // 1. Build the fd_set: listener + every client.
+            fd_set rd;
+            FD_ZERO(&rd);
+            FD_SET(listener.get(), &rd);
+            socket_t maxfd = listener.get();
+            for (auto& kv : clients) {
+                FD_SET(kv.first, &rd);
+                if (kv.first > maxfd) maxfd = kv.first;
+            }
 
-                if (slot == -1)
-                {
-                    cout << "Maximum clients reached!" << endl;
-                    close_socket(new_client);
-                }
-                else
-                {
-                    clients[slot] = new_client;
+            // 2. Wait for activity.
+            if (select(static_cast<int>(maxfd) + 1, &rd, nullptr, nullptr, nullptr) < 0) {
+                if (net::was_interrupted()) continue;
+                net::fail("select");
+            }
 
-                    usernames[slot] =
-                        "user" + to_string(next_user_id++);
-
-                    input_buffers[slot].clear();
-
-                    string welcome =
-                        "Welcome to the chat server!\n"
-                        "Your username is " +
-                        usernames[slot] + "\n";
-
-                    if (!send_all(new_client, welcome))
-                    {
-                        close_socket(new_client);
-
-                        clients[slot] = INVALID_SOCKET_VALUE;
-                        usernames[slot].clear();
-                    }
-                    else
-                    {
-                        cout << usernames[slot]
-                             << " connected!" << endl;
-
-                        broadcast_message(
-                            clients,
-                            new_client,
-                            usernames[slot] + " joined\n"
-                        );
+            // 3. New connection?
+            if (FD_ISSET(listener.get(), &rd)) {
+                sockaddr_storage peer{};
+                sock_len peer_len = sizeof peer;
+                net::Socket ns(accept(listener.get(), reinterpret_cast<sockaddr*>(&peer), &peer_len));
+                if (ns.valid()) {
+                    std::string addr = net::peer_name(reinterpret_cast<sockaddr*>(&peer), peer_len);
+                    if (clients.size() >= MAX_CLIENTS) {
+                        const std::string msg = "Error: server full\n";
+                        net::send_all(ns.get(), msg.data(), msg.size());
+                    } else {
+                        Client c;
+                        do { c.name = "user" + std::to_string(next_id++); }   // R3
+                        while (name_in_use(clients, c.name, nullptr));
+                        c.addr = addr;
+                        socket_t key = ns.get();
+                        c.sock = std::move(ns);
+                        Client& ref = clients.emplace(key, std::move(c)).first->second;
+                        std::cout << "[+] " << ref.name << " (" << addr << ") joined, "
+                                  << clients.size() << " online" << std::endl;
+                        send_line(ref, "Welcome, " + ref.name +
+                                       ". Commands: /nick NAME, /who, /quit");
+                        broadcast(clients, ref.name + " joined", &ref);       // R8
                     }
                 }
             }
-        }
 
-        // Receive data from connected clients.
-        for (int i = 0; i < MAX_CLIENTS; i++)
-        {
-            if (clients[i] != INVALID_SOCKET_VALUE &&
-                FD_ISSET(clients[i], &readfds))
-            {
-                char buffer[1024];
+            // 4. Data from existing clients.
+            for (auto& kv : clients) {
+                Client& c = kv.second;
+                if (c.closing || !FD_ISSET(kv.first, &rd)) continue;
 
-                int bytes_received = socket_recv(
-                    clients[i],
-                    buffer,
-                    sizeof(buffer)
-                );
+                char buf[2048];
+                long long n = net::recv_some(c.sock.get(), buf, sizeof buf);
+                if (n <= 0) { c.closing = true; continue; }
+                c.inbuf.append(buf, static_cast<size_t>(n));
 
-                if (bytes_received <= 0)
-                {
-                    disconnect_client(
-                        i, clients, usernames, input_buffers
-                    );
-
-                    continue;
+                // Handle every complete line; keep the rest for next time (R9).
+                size_t pos;
+                while (!c.closing && (pos = c.inbuf.find('\n')) != std::string::npos) {
+                    std::string line = c.inbuf.substr(0, pos);
+                    c.inbuf.erase(0, pos + 1);
+                    if (!line.empty() && line.back() == '\r') line.pop_back();
+                    if (line.size() > MAX_LINE) { send_line(c, "Error: line too long"); continue; }
+                    handle_line(clients, c, line);
                 }
-
-                input_buffers[i].append(
-                    buffer,
-                    bytes_received
-                );
-
-                // Process all complete lines.
-                size_t newline_position;
-
-                while ((newline_position =
-                    input_buffers[i].find('\n')) != string::npos)
-                {
-                    string line =
-                        input_buffers[i].substr(
-                            0, newline_position
-                        );
-
-                    input_buffers[i].erase(
-                        0, newline_position + 1
-                    );
-
-                    // Support CRLF.
-                    if (!line.empty() && line.back() == '\r')
-                        line.pop_back();
-
-                    if (line.length() > MAX_LINE_LENGTH)
-                    {
-                        send_all(
-                            clients[i],
-                            "Error: message is too long\n"
-                        );
-
-                        disconnect_client(
-                            i, clients, usernames, input_buffers
-                        );
-
-                        break;
-                    }
-
-                    if (!handle_line(
-                        i, line, clients,
-                        usernames, input_buffers))
-                    {
-                        break;
-                    }
-                }
-
-                // Protect against an unfinished oversized line.
-                if (clients[i] != INVALID_SOCKET_VALUE &&
-                    input_buffers[i].length() > MAX_LINE_LENGTH)
-                {
-                    send_all(
-                        clients[i],
-                        "Error: message is too long\n"
-                    );
-
-                    disconnect_client(
-                        i, clients, usernames, input_buffers
-                    );
+                if (c.inbuf.size() > MAX_LINE) {        // no newline for too long
+                    send_line(c, "Error: line too long");
+                    c.closing = true;
                 }
             }
+
+            // 5. Remove closed clients.
+            reap(clients);
         }
+    } catch (const std::exception& e) {
+        std::cerr << "Error: " << e.what() << "\n";
+        return 1;
     }
-
-    // Close all remaining clients.
-    for (int i = 0; i < MAX_CLIENTS; i++)
-    {
-        if (clients[i] != INVALID_SOCKET_VALUE)
-        {
-            close_socket(clients[i]);
-        }
-    }
-
-    close_socket(server_socket);
-    net_cleanup();
-
-    cout << "Server stopped." << endl;
-
-    return 0;
 }
